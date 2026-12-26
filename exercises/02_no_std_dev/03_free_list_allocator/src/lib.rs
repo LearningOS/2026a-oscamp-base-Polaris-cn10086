@@ -38,6 +38,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
+use core::sync::atomic::Ordering;
 
 /// Free block header, stored at the beginning of each free memory block
 struct FreeBlock {
@@ -115,23 +116,81 @@ unsafe impl GlobalAlloc for FreeListAllocator {
         // - Check if curr address satisfies align, and (*curr).size >= size
         // - If found, remove it from the list (update prev's next or the free_list head)
         // - Return curr as *mut u8
+        let mut prev: *mut FreeBlock  = null_mut();
+        let mut curr = self.free_list_head();
+        while !curr.is_null() {
+                    // SAFETY: curr 指向空闲链表中的有效 FreeBlock。
+                    let block = unsafe { &*curr };
 
-        // TODO: Step 2 — no suitable block in free_list, allocate from bump region
-        //
-        // Same logic as 02_bump_allocator's alloc
-        todo!()
+                    let aligned = (curr as usize) % align == 0;
+                    let big_enough = block.size >= size;
+                    let next = block.next;
+
+                    if aligned && big_enough {
+                        // 把 curr 从链表中摘除
+                        if prev.is_null() {
+                            self.set_free_list_head(next);
+                        } else {
+                            // SAFETY: prev 指向链表中的有效块。
+                            unsafe {
+                                (*prev).next = next;
+                            }
+                        }
+
+                        return curr as *mut u8;
+                    }
+
+                    prev = curr;
+                    curr = next;
+                }
+
+                // Step 2：空闲链表没有合适的块，从 bump 区域分配
+                let mut current = self.bump_next.load(Ordering::SeqCst);
+
+                loop {
+                    let aligned = match current.checked_add(align - 1) {
+                        Some(v) => v & !(align - 1),
+                        None => return core::ptr::null_mut(),
+                    };
+
+                    let end = match aligned.checked_add(size) {
+                        Some(v) => v,
+                        None => return core::ptr::null_mut(),
+                    };
+
+                    if end > self.heap_end {
+                        return core::ptr::null_mut();
+                    }
+
+                    match self.bump_next.compare_exchange(
+                        current,
+                        end,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => return aligned as *mut u8,
+                        Err(actual) => current = actual,
+                    }
+                }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let size = layout.size().max(core::mem::size_of::<FreeBlock>());
-
         // TODO: Insert the freed block at the head of free_list
         //
         // Steps:
         // 1. Cast ptr to *mut FreeBlock
         // 2. Write FreeBlock { size, next: current list head }
         // 3. Update free_list head to ptr
-        todo!()
+        let size = layout.size().max(core::mem::size_of::<FreeBlock>());
+        let block = ptr as *mut FreeBlock;
+        let next = self.free_list_head();
+
+        unsafe {
+            core::ptr::write(block, FreeBlock { size, next });
+        }
+
+        self.set_free_list_head(block);
+
     }
 }
 
